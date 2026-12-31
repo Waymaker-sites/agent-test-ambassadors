@@ -1,4 +1,4 @@
-import { greet } from '../shared/not-here'
+import { greet } from '../shared/greet'
 
 // Runs one sample action and says what happened. A refusal is reported, not thrown.
 export default async function handler(request: Request, ctx: any) {
