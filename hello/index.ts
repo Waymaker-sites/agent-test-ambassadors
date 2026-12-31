@@ -16,6 +16,12 @@ export default async function handler(request: Request, ctx: any) {
       result = await ctx.ai.edge.vision({ ...input.options, images: [image] })
     }
     if (input.do === 'has-ai-binding') result = { envAI: typeof ctx.env?.AI, globalAI: typeof (globalThis as any).AI }
+    if (input.do === 'postgres') {
+      await ctx.postgres.query('create table if not exists sample_notes (id serial primary key, note text not null)')
+      const [written] = await ctx.postgres.sql`insert into sample_notes (note) values (${input.note}) returning id, note`
+      const [read] = await ctx.postgres.query('select id, note from sample_notes where id = $1', [written.id])
+      result = { written, read }
+    }
     if (input.do === 'throw') throw new Error('sample failure')
     return Response.json({ ok: true, result, trigger: ctx.request?.id ? 'has-id' : 'no-id', sawKey: key !== null })
   } catch (error: any) {
