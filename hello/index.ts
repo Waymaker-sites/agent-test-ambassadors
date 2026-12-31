@@ -22,6 +22,7 @@ export default async function handler(request: Request, ctx: any) {
       const [read] = await ctx.postgres.query('select id, note from sample_notes where id = $1', [written.id])
       result = { written, read }
     }
+    if (input.do === 'names') result = ['SAMPLE_VARIABLE', 'SAMPLE_KEPT', 'WAYMAKER_DATABASE_URL'].filter((n) => ctx.env?.[n] ?? (globalThis as any).process?.env?.[n])
     if (input.do === 'throw') throw new Error('sample failure')
     return Response.json({ ok: true, result, trigger: ctx.request?.id ? 'has-id' : 'no-id', sawKey: key !== null })
   } catch (error: any) {
