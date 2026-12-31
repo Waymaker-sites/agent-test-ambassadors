@@ -1,0 +1,7 @@
+{
+  "name": "agent-test-server-app",
+  "private": true,
+  "version": "0.0.0",
+  "scripts": { "build": "echo nothing to prebuild" },
+  "dependencies": { "@waymakeros/db": "latest" }
+}
