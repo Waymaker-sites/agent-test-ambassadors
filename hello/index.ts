@@ -9,6 +9,13 @@ export default async function handler(request: Request, ctx: any) {
     if (input.do === 'insert') result = await ctx.tables.insert(input.table, input.record)
     if (input.do === 'query') result = await ctx.tables.query(input.table, { limit: 5 })
     if (input.do === 'ai') result = await ctx.ai.generate({ prompt: input.prompt, maxTokens: 50 })
+    if (input.do === 'edge-generate') result = await ctx.ai.edge.generate(input.options)
+    if (input.do === 'edge-structured') result = await ctx.ai.edge.structured(input.options)
+    if (input.do === 'edge-vision') {
+      const image = Uint8Array.from(atob(input.image), (c) => c.charCodeAt(0))
+      result = await ctx.ai.edge.vision({ ...input.options, images: [image] })
+    }
+    if (input.do === 'has-ai-binding') result = { envAI: typeof ctx.env?.AI, globalAI: typeof (globalThis as any).AI }
     if (input.do === 'throw') throw new Error('sample failure')
     return Response.json({ ok: true, result, trigger: ctx.request?.id ? 'has-id' : 'no-id', sawKey: key !== null })
   } catch (error: any) {
