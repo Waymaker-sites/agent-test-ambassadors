@@ -36,7 +36,8 @@ async def run(request, ctx, body):
 
 
 async def handler(request, ctx):
-    body = await request.json()
+    # A scheduled run has no body.
+    body = {} if request.headers.get("X-Trigger") == "cron" else await request.json()
     if body.get("do") == "throw":
         raise RuntimeError("sample failure")
     if body.get("do") == "response":
