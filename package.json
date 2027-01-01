@@ -5,5 +5,8 @@
   "type": "module",
   "dependencies": {
     "@waymakeros/agent-runtime": "0.1.0"
+  },
+  "scripts": {
+    "build": "node -e \"0\""
   }
 }
