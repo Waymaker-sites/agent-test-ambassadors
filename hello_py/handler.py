@@ -1,7 +1,7 @@
 import os
 
 from slugify import slugify
-from waymaker import Response, WaymakerError
+from waymaker import DatabaseError, Response, WaymakerError
 
 from lib.greet import greet
 
@@ -45,4 +45,6 @@ async def handler(request, ctx):
         result = await run(request, ctx, body)
     except WaymakerError as error:
         return {"ok": False, "kind": type(error).__name__, "error": str(error), "status": error.status, "code": getattr(error, "code", None)}
+    except DatabaseError as error:
+        return {"ok": False, "kind": "DatabaseError", "error": str(error), "code": error.code}
     return {"ok": True, "result": result, "has_id": bool(ctx.request.id), "saw_key": request.headers.get("X-API-Key") is not None, "trigger": request.headers.get("X-Trigger")}
