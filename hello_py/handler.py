@@ -26,6 +26,11 @@ async def run(request, ctx, body):
         await q("create table if not exists sample_py (id serial primary key, note text not null, price numeric, tags jsonb, ok boolean)")
         written = await q("insert into sample_py (note, price, tags, ok) values ($1, $2, $3, $4) returning id", [body.get("note"), "12.50", '["a","b"]', True])
         return (await q("select id, note, price, tags, ok from sample_py where id = $1", [written[0]["id"]]))[0]
+    if do == "address":
+        # Yes or no only: can the database's address be seen on the object, in a log line, or in the variables?
+        seen = lambda text: "postgres://" in text or "postgresql://" in text
+        pg = ctx.postgres
+        return {"on_object": seen(repr(getattr(pg, "__dict__", {}))), "in_repr": seen(repr(pg) + str(pg)), "in_ctx": seen(repr(getattr(ctx, "__dict__", {}))), "in_env": seen(repr(dict(ctx.env)) + repr(dict(os.environ)))}
     if do == "bad-query":
         return await ctx.postgres.query("select * from no_such_table")
     if do == "table":
