@@ -16,6 +16,13 @@ export default defineAgent({
     }
     if (pathname === '/woke') return Response.json({ tenant: ctx.tenantId, woke: (await ctx.state.get('woke')) ?? null })
     if (pathname === '/env') return Response.json({ names: Object.keys(ctx.env ?? {}).sort(), plain: (ctx.env as any)?.COLOUR === 'teal' })
+    if (pathname === '/away') return Response.redirect('https://example.com/agent-test-away', 302)
+    if (pathname === '/ask') {
+      try {
+        const r = await ctx.ai.generate({ prompt: 'agent-test: say ok', maxTokens: 16 })
+        return Response.json({ answered: true, by: r.provider })
+      } catch (e) { return Response.json({ answered: false, error: String((e as Error).message).slice(0, 200) }) }
+    }
     if (pathname === '/boom') throw new Error('agent-test failure')
     return Response.json({ agent: 'is running', build: 1, tenant: ctx.tenantId })
   },
