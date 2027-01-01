@@ -1,2 +1,25 @@
 import { defineAgent } from '@waymakeros/agent-runtime'
-export default defineAgent({ async onRequest() { return Response.json({ agent: 'is running' }) } })
+
+// Test Agent for the live proof. It answers with what it remembers; it never returns a value from ctx.env.
+export default defineAgent({
+  async onRequest(request, ctx) {
+    const { pathname } = new URL(request.url)
+    if (pathname === '/count') {
+      const n = ((await ctx.state.get<number>('n')) ?? 0) + 1
+      await ctx.state.put('n', n)
+      return Response.json({ agent: 'is running', build: 1, tenant: ctx.tenantId, n })
+    }
+    if (pathname === '/remind') {
+      await ctx.state.delete('woke')
+      await ctx.schedule.in(20_000)
+      return Response.json({ tenant: ctx.tenantId, asked: new Date().toISOString() })
+    }
+    if (pathname === '/woke') return Response.json({ tenant: ctx.tenantId, woke: (await ctx.state.get('woke')) ?? null })
+    if (pathname === '/env') return Response.json({ names: Object.keys(ctx.env ?? {}).sort(), plain: (ctx.env as any)?.COLOUR === 'teal' })
+    if (pathname === '/boom') throw new Error('agent-test failure')
+    return Response.json({ agent: 'is running', build: 1, tenant: ctx.tenantId })
+  },
+  async onAlarm(ctx) {
+    await ctx.state.put('woke', { at: new Date().toISOString(), tenant: ctx.tenantId })
+  },
+})
