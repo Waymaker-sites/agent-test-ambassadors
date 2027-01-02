@@ -15,7 +15,7 @@ const APP = {
       moves: { start: { label: 'Start work', from: ['new', 'waiting'], to: 'open', by: ALL }, wait: { label: 'Wait for the customer', from: ['new', 'open'], to: 'waiting', by: ALL }, solve: { label: 'Solved', from: ['new', 'open', 'waiting'], to: 'solved', by: ALL }, again: { label: 'Open it again', from: ['solved'], to: 'open', by: ALL } },
     },
     desk_messages: {
-      one: 'message', title: 'body', of: 'ticket', also: { side: 'team' }, owner: 'by_id', ownerName: 'by_name', shown: { side: { label: 'From' }, by_name: { label: 'Who' } }, extra: { sent: 'When' },
+      one: 'message', title: 'body', of: 'ticket', also: { side: 'team' }, owner: 'by_id', ownerName: 'by_name', shown: { side: { label: 'From' }, by_name: { label: 'Who' } },
       fields: { ticket: { label: 'Ticket', type: 'link', table: 'desk_tickets', required: true, once: true }, body: { label: 'Message', required: true, long: true, max: 5000 }, private: { label: 'Only our team sees this', type: 'yesno', required: true } },
       see: ALL, add: ['agent', 'admin'], change: {}, remove: {}, then: { key: 'ticket', first: 'answered', when: ['new', 'open', 'waiting'], set: (_me: any, m: any) => m.private ? null : { status: 'waiting' } },
     },
@@ -26,7 +26,7 @@ const APP = {
   },
   open: {
     send: { ticket: { table: 'desk_tickets', fields: ['name', 'email', 'kind', 'subject', 'about'], also: { priority: 'Normal' }, file: 'optional', link: true, perPerson: 10, perHour: 200 } },
-    link: { ticket: { table: 'desk_tickets', fields: ['number', 'subject', 'about', 'status', 'name'], thread: { table: 'desk_messages', key: 'ticket', when: { private: false }, fields: ['side', 'by_name', 'body', 'created_at'], reply: ['body'], from: ['new', 'open', 'waiting', 'solved'], also: { side: 'customer', private: false }, then: { status: 'open' }, perPerson: 30, perHour: 400 } } },
+    link: { ticket: { table: 'desk_tickets', fields: ['number', 'subject', 'about', 'status', 'name'], thread: { table: 'desk_messages', key: 'ticket', when: { private: false }, fields: ['side', 'by_name', 'body', 'added'], reply: ['body'], from: ['new', 'open', 'waiting', 'solved'], also: { side: 'customer', private: false }, then: { status: 'open' }, perPerson: 30, perHour: 400 } } },
   },
 }
 
@@ -234,7 +234,7 @@ async function run(body: any, ctx: any, me: any) {
   if (action === 'add') {
     if (!table.add?.includes(me.role)) throw new Refuse(403, 'You are not allowed to do that.')
     if (table.single && (await ctx.tables.query(name, { filter: { [table.owner]: me.id }, limit: 1 })).length) throw new Refuse(409, 'You already have one. Change that one.')
-    const record: any = { ...clean(table, values, true), ...(table.also ?? {}), ...(table.start ? { status: table.start } : {}) }
+    const record: any = { ...clean(table, values, true), ...(table.also ?? {}), ...(table.start ? { status: table.start } : {}), added: today() }
     if (table.owner && !table.given) { record[table.owner] = me.id; if (table.ownerName) record[table.ownerName] = me.name }
     await checkLinks(ctx, table.fields, record, me)
     if (table.work) Object.assign(record, table.work(record))
@@ -406,7 +406,7 @@ async function openDoor(body: any, ctx: any) {
     const f = d.file && body.data ? fileFrom(body.data) : null, link = d.link ? newLink() : ''
     if (d.file === 'required' && !f) throw new Refuse(400, 'Please add the file.')
     await slow(ctx, name, d.perPerson ?? 10, d.perHour ?? 200) // after the checks, so a mistake in the form isn't counted
-    const record: any = { ...values, ...(d.also ?? {}), ...(table.start ? { status: table.start } : {}), ...(link ? { link_hash: await sha(link) } : {}) }
+    const record: any = { ...values, ...(d.also ?? {}), ...(table.start ? { status: table.start } : {}), added: today(), ...(link ? { link_hash: await sha(link) } : {}) }
     if (table.work) Object.assign(record, table.work(record))
     if (table.number) record.number = await nextNumber(ctx, d.table, table.number)
     let row: any
@@ -434,7 +434,7 @@ async function openDoor(body: any, ctx: any) {
     if (d.thread.from && !d.thread.from.includes(row.status)) throw new Refuse(409, 'This is closed.')
     const t = (APP.tables as any)[d.thread.table], values = clean({ fields: Object.fromEntries(d.thread.reply.map((f: string) => [f, t.fields[f]])) }, body.values, true)
     await slow(ctx, `${name} reply`, d.thread.perPerson ?? 60, d.thread.perHour ?? 480)
-    const sent = await ctx.tables.insert(d.thread.table, { ...values, ...(d.thread.also ?? {}), [d.thread.key]: row.id, ...(d.thread.at ? { [d.thread.at]: today() } : {}) })
+    const sent = await ctx.tables.insert(d.thread.table, { ...values, ...(d.thread.also ?? {}), [d.thread.key]: row.id, added: today() })
     if (d.thread.then) await ctx.tables.update(d.table, { id: row.id, status: row.status }, { ...d.thread.then, ...(d.thread.stamp ? { [d.thread.stamp]: today() } : {}) })
     return { row: only(sent, d.thread.fields) }
   }
