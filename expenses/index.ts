@@ -1,6 +1,8 @@
 const APP = {
   people: 'expense_people',
   bucket: 'expense-receipts',
+  reads: 'expense_reads',
+  readsPerDay: 30,
   roles: ['member', 'manager', 'admin'],
   tables: {
     expenses: {
@@ -33,6 +35,7 @@ const APP = {
     },
   },
 }
+
 // ---- The rules engine. The same in every Waymaker app Blueprint: change APP above, not this. ----
 const AUTH = 'https://auth.waymakerone.com/context/auth/validate'
 class Refuse extends Error { constructor(public status: number, message: string) { super(message) } }
@@ -42,13 +45,16 @@ const today = () => new Date().toISOString()
 async function whoIs(request: any, ctx: any) {
   const token = (request.headers.get('Authorization') ?? '').replace(/^Bearer /, '')
   if (!token) throw new Refuse(401, 'Please sign in.')
-  const res = await fetch(`${AUTH}?app_id=${encodeURIComponent(ctx.env.APP_ID ?? '')}`, { headers: { Authorization: `Bearer ${token}` } }).catch(() => null)
+  const res = await fetch(`${AUTH}?app_id=${encodeURIComponent(ctx.env.APP_ID)}`, { headers: { Authorization: `Bearer ${token}` } }).catch(() => null)
   if (res?.status === 401) throw new Refuse(401, 'Please sign in again.')
   if (!res?.ok) throw new Refuse(503, 'We could not check your sign-in. Please try again.')
   const user = (await res.json())?.user
   if (!user?.id) throw new Refuse(401, 'Please sign in again.')
   const rows = await ctx.tables.query(APP.people, { filter: { user_id: user.id }, limit: 10 })
-  if (rows.length === 0) await ctx.tables.insert(APP.people, { user_id: user.id, name: user.name ?? '', email: user.email ?? '', role: '' })
+  if (rows.length === 0) {
+    const added = await ctx.tables.insert(APP.people, { user_id: user.id, name: user.name ?? '', email: user.email ?? '', role: '' })
+    if (!added?.id) throw new Error('not added')
+  }
   // Two rows for one person must agree, or nobody can tell which one is meant.
   const roles = [...new Set(rows.map((r: any) => String(r.role ?? '').trim().toLowerCase()))]
   const role = roles.length === 1 && APP.roles.includes(roles[0] as string) ? roles[0] as string : ''
@@ -104,6 +110,20 @@ function fileFrom(data: unknown) {
 }
 function base64(b: Uint8Array) { let s = ''; for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode(...b.subarray(i, i + 8192)); return btoa(s) }
 
+/** Reading a picture uses the organization's AI credits, so each person has a daily limit. */
+async function countRead(ctx: any, me: any) {
+  const day = today().slice(0, 10)
+  // Written first, then counted: requests sent together all count each other, so none slips past the limit.
+  const mark = await ctx.tables.insert(APP.reads, { user_id: me.id, day })
+  if (!mark?.id) throw new Error('not counted')
+  const marks = await ctx.tables.query(APP.reads, { filter: { user_id: me.id }, limit: 500 })
+  if (marks.filter((m: any) => m.day === day).length > APP.readsPerDay) {
+    await ctx.tables.delete(APP.reads, { id: mark.id })
+    throw new Refuse(429, `You have read ${APP.readsPerDay} pictures today. Please fill in the form.`)
+  }
+  if (marks.some((m: any) => m.day !== day)) await ctx.tables.delete(APP.reads, { user_id: me.id, day: { neq: day } })
+}
+
 const reach = (rule: any, role: string) => rule?.[role] ?? 'none' // 'all', 'own' or 'none'
 const isOwn = (table: any, row: any, me: any) => !!table.owner && row[table.owner] === me.id
 
@@ -154,6 +174,7 @@ async function run(body: any, ctx: any, me: any) {
     if (!ctx.ai?.edge) throw new Refuse(501, 'Reading a picture is not available for your organization yet. Please fill in the form.')
     const f = fileFrom(body.data)
     if (f.type === 'application/pdf') throw new Refuse(400, 'Only a picture can be read. Please fill in the form for a PDF.')
+    await countRead(ctx, me)
     const answer = await ctx.ai.edge.vision({ prompt: table.reader, images: [f.bytes.buffer], maxTokens: 500, temperature: 0 }).catch(() => { throw new Refuse(502, 'The picture could not be read. Please fill in the form.') })
     let found: any = {}
     try { found = JSON.parse(String(answer.text).match(/\{[\s\S]*\}/)?.[0] ?? '{}') } catch { /* no suggestions */ }
@@ -217,8 +238,10 @@ async function run(body: any, ctx: any, me: any) {
 const one = (rows: any[]) => { if (!rows?.length) throw new Refuse(409, 'Someone else changed this. Please reload.'); return { row: rows[0] } }
 
 export default async function handler(request: any, ctx: any) {
+  // Without these two, nobody can be checked and no page may read the answers, so everyone is refused.
+  if (!/^https:\/\/[^/]+$/.test(ctx.env.SITE ?? '') || !ctx.env.APP_ID) return Response.json({ error: "This app isn't set up yet." }, { status: 500 })
   const headers = {
-    'Access-Control-Allow-Origin': ctx.env.SITE ?? 'null',
+    'Access-Control-Allow-Origin': ctx.env.SITE,
     'Access-Control-Allow-Headers': 'Authorization, Content-Type',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
     'Cache-Control': 'no-store',
