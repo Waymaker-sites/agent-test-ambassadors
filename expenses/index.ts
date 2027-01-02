@@ -58,8 +58,12 @@ async function whoIs(request: any, ctx: any) {
   // Two rows for one person must agree, or nobody can tell which one is meant.
   const roles = [...new Set(rows.map((r: any) => String(r.role ?? '').trim().toLowerCase()))]
   const role = roles.length === 1 && APP.roles.includes(roles[0] as string) ? roles[0] as string : ''
-  return { id: user.id as string, name: String(user.name || user.email || 'Someone'), role }
+  const party = APP.party && new Set(rows.map((r: any) => r[APP.party])).size === 1 ? rows[0][APP.party] || '' : '' // which client, for an app that has clients
+  return { id: user.id as string, name: String(user.name || user.email || 'Someone'), role, party }
 }
+
+const ASKED = { ask: { label: 'Each question', required: true, max: 300 }, kind: { label: 'The type of answer', required: true, options: ['Short answer', 'Long answer', 'Email', 'Number', 'Date', 'Yes or no', 'Choose one', 'Choose any', 'Out of 5', '0 to 10'] }, options: { label: 'The choices', max: 3000 }, required: { label: 'Needs an answer', type: 'yesno' } }
+const LINE = { what: { label: 'Each line', required: true, max: 300 }, qty: { label: 'How many', type: 'number', required: true, min: 0, max: 1e6 }, price: { label: 'Price', type: 'number', required: true, min: -1e9, max: 1e9 } }
 
 /** Keeps only the columns a person may fill in, each checked. Anything else is refused, not ignored. */
 function clean(table: any, input: any, whole: boolean) {
@@ -67,6 +71,7 @@ function clean(table: any, input: any, whole: boolean) {
   for (const key of Object.keys(input ?? {})) if (!(key in table.fields)) throw new Refuse(400, `${key} can't be set here.`)
   for (const [key, rule] of Object.entries<any>(table.fields)) {
     if (!whole && !(key in (input ?? {}))) continue
+    if (!whole && rule.once) throw new Refuse(400, `${rule.label} can't be changed.`)
     const raw = input?.[key]
     const empty = raw === undefined || raw === null || String(raw).trim() === ''
     if (empty) { if (rule.required) throw new Refuse(400, `${rule.label} is needed.`); out[key] = null; continue }
@@ -78,6 +83,19 @@ function clean(table: any, input: any, whole: boolean) {
       const s = String(raw); const d = new Date(`${s}T00:00:00Z`)
       if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== s) throw new Refuse(400, `${rule.label} must be a date.`)
       out[key] = s
+    } else if (rule.type === 'lines') { // what was sold: kept as text in one column
+      if (!Array.isArray(raw) || raw.length === 0 || raw.length > 100) throw new Refuse(400, `${rule.label} needs between 1 and 100 lines.`)
+      out[key] = JSON.stringify(raw.map((l: any) => clean({ fields: LINE }, l, true)))
+    } else if (rule.type === 'time') {
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(raw))) throw new Refuse(400, `${rule.label} must be a time, such as 09:30.`)
+      out[key] = String(raw)
+    } else if (rule.type === 'questions') { // what a form or survey asks: kept as text in one column
+      if (!Array.isArray(raw) || raw.length === 0 || raw.length > 50) throw new Refuse(400, 'Add between 1 and 50 questions.')
+      out[key] = JSON.stringify(raw.map((q: any) => {
+        const { ask, kind, options, required } = clean({ fields: ASKED }, { ask: q?.ask, kind: q?.kind, options: q?.options, required: q?.required === true }, true) as any, list = String(options ?? '').split('\n').map((o) => o.trim()).filter(Boolean)
+        if (/^Choose/.test(kind) && (list.length < 2 || list.length > 30)) throw new Refuse(400, `"${ask}" needs between 2 and 30 choices, one on each line.`)
+        return { ask, kind, options: list.join('\n'), required }
+      }))
     } else if (rule.type === 'yesno') {
       if (typeof raw !== 'boolean') throw new Refuse(400, `${rule.label} must be yes or no.`)
       out[key] = raw
@@ -110,6 +128,63 @@ function fileFrom(data: unknown) {
 }
 function base64(b: Uint8Array) { let s = ''; for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode(...b.subarray(i, i + 8192)); return btoa(s) }
 
+/** Everyone with access, by name, to choose from. Never their email or their role. Clients are never listed: one must not learn of another. */
+async function team(ctx: any) {
+  const rows = await ctx.tables.query(APP.people, { limit: 500 }), role = (r: any) => String(r.role ?? '').trim().toLowerCase()
+  return rows.filter((r: any) => APP.roles.includes(role(r)) && role(r) !== APP.partyRole).map((r: any) => ({ id: r.user_id, name: r.name || 'No name' }))
+}
+
+/** A link must name a record this person can see, and a person must have access. Otherwise it is refused. */
+async function checkLinks(ctx: any, fields: any, values: any, me: any) {
+  for (const [key, rule] of Object.entries<any>(fields)) {
+    if (values[key] == null) continue
+    if (rule.type === 'link') {
+      const to = await findRow(ctx, (APP.tables as any)[rule.table], rule.table, values[key], me).catch((e) => { throw e instanceof Refuse ? new Refuse(400, `${rule.label} was not found.`) : e })
+      for (const [mine, theirs] of Object.entries<string>(rule.copies ?? {})) values[mine] = to[theirs] ?? null // such as whose project it is
+      if (rule.when && !rule.when.includes(to.status)) throw new Refuse(409, `That can't be used while it is ${to.status}.`)
+    }
+    if (rule.type === 'person' && !(await team(ctx)).some((p: any) => p.id === values[key])) throw new Refuse(400, `${rule.label} was not found.`)
+  }
+}
+
+/** The next number. Only one caller can move the counter on from a number, so no two records share one. */
+async function nextNumber(ctx: any, name: string, rule: any) {
+  for (let i = 0; i < 30; i++) {
+    const rows = await ctx.tables.query(APP.counters, { filter: { name }, limit: 2 })
+    if (rows.length !== 1 || !Number.isInteger(rows[0].next)) throw new Refuse(500, `The counters table needs one row named ${name}, with a whole number in next.`)
+    const won = await ctx.tables.update(APP.counters, { id: rows[0].id, next: rows[0].next }, { next: rows[0].next + 1 }).catch(() => [])
+    if (won?.length) return `${rule.prefix}${String(rows[0].next).padStart(4, '0')}`
+    await new Promise((r) => setTimeout(r, 20 + Math.random() * 100))
+  }
+  throw new Refuse(409, 'Many people are adding at once. Please try again.')
+}
+
+/** What happened to a record, written by the app. If this fails the change still stands. */
+async function note(ctx: any, name: string, id: string, what: string, me: any, more = '') {
+  if (APP.history) await ctx.tables.insert(APP.history, { record: id, kind: name, what, more, who: me.name, at: today() }).catch((e: any) => console.error('history not written', e?.name))
+}
+
+/** Leaves out the columns this role may not see. */
+const without = (row: any, table: any, role: string) => Object.fromEntries(Object.entries(row).filter(([k]) => !table.hidden?.[role]?.includes(k)))
+/** The columns the app knows. One you add in Commander later, such as a private note, is never sent to anyone. Nor is a link's fingerprint. */
+const columnsOf = (t: any) => new Set<string>(['id', 'added', ...Object.keys({ ...t.fields, ...t.shown, ...t.extra }), ...(t.start ? ['status'] : []), ...[t.file, t.party, t.owner, t.ownerName].filter(Boolean),
+  ...Object.values<any>(t.moves ?? {}).flatMap((m) => [...Object.keys({ ...m.fields, ...m.clear }), m.reason, m.stampBy, m.stampAt].filter(Boolean))])
+/** A row as this person may see it. A client is never sent another person's Waymaker ID. */
+function shown(row: any, name: string, me: any) {
+  const table = (APP.tables as any)[name], known = columnsOf(table), out: any = without(Object.fromEntries(Object.entries(row).filter(([k]) => known.has(k))), table, me.role)
+  if (me.role === APP.partyRole && table.owner && out[table.owner] !== me.id) out[table.owner] = null
+  return out
+}
+
+/** What the page needs to draw its forms and buttons. The rules are still checked here, every time. */
+function shape(role: string) {
+  return Object.fromEntries(Object.entries<any>(APP.tables).filter(([, t]) => reach(t.see, role) !== 'none').map(([name, t]) => [name, {
+    one: t.one, title: t.title, fields: without(t.fields, t, role), shown: without(t.shown ?? {}, t, role), owner: t.owner, statuses: t.statuses, file: t.file, reads: !!t.reader, of: t.of, during: t.during, canAdd: !!t.add?.includes(role), link: reach(t.link, role),
+    change: { who: reach(t.change, role), when: t.change?.when }, remove: { who: reach(t.remove, role), when: t.remove?.when },
+    moves: Object.fromEntries(Object.entries<any>(t.moves ?? {}).filter(([, m]) => reach(m.by, role) !== 'none').map(([k, m]) => [k, { label: m.label, from: m.from, who: reach(m.by, role), notOwn: m.notOwn, reason: m.reason && (m.ask ?? 'Why?'), fields: m.fields }])),
+  }]))
+}
+
 /** Reading a picture uses the organization's AI credits, so each person has a daily limit. */
 async function countRead(ctx: any, me: any) {
   const day = today().slice(0, 10)
@@ -124,39 +199,55 @@ async function countRead(ctx: any, me: any) {
   if (marks.some((m: any) => m.day !== day)) await ctx.tables.delete(APP.reads, { user_id: me.id, day: { neq: day } })
 }
 
-const reach = (rule: any, role: string) => rule?.[role] ?? 'none' // 'all', 'own' or 'none'
+const reach = (rule: any, role: string) => rule?.[role] ?? 'none' // 'all', 'own', 'theirs' (their client's) or 'none'
 const isOwn = (table: any, row: any, me: any) => !!table.owner && row[table.owner] === me.id
+/** Whether a rule reaches this row. */
+const within = (r: string, table: any, row: any, me: any) => r === 'all' || (r === 'own' && isOwn(table, row, me)) || (r === 'theirs' && !!me.party && row[table.party] === me.party)
 
 async function findRow(ctx: any, table: any, name: string, id: unknown, me: any) {
-  const row = typeof id === 'string' && id ? (await ctx.tables.query(name, { filter: { id }, limit: 1 }))[0] : undefined
-  const sees = reach(table.see, me.role)
+  const row = typeof id === 'string' && id ? (await ctx.tables.query(name, { filter: { id, ...(table.only?.[me.role] ?? {}) }, limit: 1 }))[0] : undefined
   // One answer for "no such row" and "not yours", so nobody can find out what exists.
-  if (!row || sees === 'none' || (sees === 'own' && !isOwn(table, row, me))) throw new Refuse(404, 'That was not found.')
+  if (!row || !within(reach(table.see, me.role), table, row, me)) throw new Refuse(404, 'That was not found.')
   return row
 }
 
 function mayChange(table: any, row: any, me: any, rule: any) {
-  const r = reach(rule, me.role)
-  if (r === 'none' || (r === 'own' && !isOwn(table, row, me))) throw new Refuse(403, 'You are not allowed to do that.')
+  if (!within(reach(rule, me.role), table, row, me)) throw new Refuse(403, 'You are not allowed to do that.')
   if (rule.when && !rule.when.includes(row.status)) throw new Refuse(409, `This is ${row.status}, so it can't be changed.`)
+}
+
+/** Some rows are fixed once what they belong to moves on, such as who signs a document that has been sent. */
+async function stillOpen(ctx: any, table: any, row: any) {
+  if (!table.during) return
+  const { key, when } = table.during, over = (await ctx.tables.query(table.fields[key].table, { filter: { id: String(row[key] ?? '') }, limit: 1 }))[0]
+  if (!over || !when.includes(over.status)) throw new Refuse(409, `That can't be changed now${over ? `: it is ${over.status}` : ''}.`)
 }
 
 async function run(body: any, ctx: any, me: any) {
   const { action, table: name, id, values, move } = body ?? {}
-  if (action === 'me') return { name: me.name, role: me.role, id: me.id }
+  if (action === 'me') return { name: me.name, role: me.role, id: me.id, ...(me.role ? { tables: shape(me.role) } : {}) }
   if (!me.role) throw new Refuse(403, 'You are on the list, and waiting for an admin to give you access.')
-  const table = Object.hasOwn(APP.tables, name) ? (APP.tables as any)[name] : null
-  if (!table) throw new Refuse(404, 'That was not found.')
+  if (action === 'team') return { rows: me.role === APP.partyRole ? [] : await team(ctx) } // a client chooses nobody, so is told of nobody
+  const full = Object.hasOwn(APP.tables, name) ? (APP.tables as any)[name] : null
+  if (!full) throw new Refuse(404, 'That was not found.')
+  const table = { ...full, fields: without(full.fields, full, me.role) } // a column someone can't see, they can't set
 
+  if (action === 'shared') { // a few columns everyone may see, such as who is away
+    if (!table.shared) throw new Refuse(404, 'That was not found.')
+    const rows = await ctx.tables.query(name, { filter: { status: table.shared.when }, order: { column: 'created_at', ascending: false }, limit: 500 })
+    return { rows: rows.map((r: any) => Object.fromEntries(table.shared.fields.map((f: string) => [f, r[f]]))) }
+  }
   if (action === 'list') {
     const sees = reach(table.see, me.role)
     if (sees === 'none') throw new Refuse(403, 'You are not allowed to see this.')
-    const mine = sees === 'own' ? { [table.owner]: me.id } : {}
+    if (sees === 'theirs' && !me.party) return { rows: [], all: true }
+    if (table.of) await findRow(ctx, (APP.tables as any)[table.fields[table.of].table], table.fields[table.of].table, body.of, me) // such as one chat's messages
+    const mine = { ...(table.of ? { [table.of]: body.of } : {}), ...(table.only?.[me.role] ?? {}), ...(sees === 'own' ? { [table.owner]: me.id } : sees === 'theirs' ? { [table.party]: me.party } : {}) }
     const rows: any[] = []
     let after = ''
     for (let page = 0; page < 20; page++) { // 10,000 rows
       const got = await ctx.tables.query(name, { filter: { ...mine, ...(after ? { id: { gt: after } } : {}) }, order: { column: 'id', ascending: true }, limit: 500 })
-      rows.push(...got)
+      rows.push(...got.map((r: any) => shown(r, name, me)))
       if (got.length < 500) return { rows, all: true }
       after = got[got.length - 1].id
     }
@@ -164,9 +255,24 @@ async function run(body: any, ctx: any, me: any) {
   }
   if (action === 'add') {
     if (!table.add?.includes(me.role)) throw new Refuse(403, 'You are not allowed to do that.')
-    const record: any = { ...clean(table, values, true), ...(table.start ? { status: table.start } : {}) }
-    if (table.owner) { record[table.owner] = me.id; if (table.ownerName) record[table.ownerName] = me.name }
-    return { row: await ctx.tables.insert(name, record) }
+    if (table.single && (await ctx.tables.query(name, { filter: { [table.owner]: me.id }, limit: 1 })).length) throw new Refuse(409, 'You already have one. Change that one.')
+    const record: any = { ...clean(table, values, true), ...(table.also ?? {}), ...(table.start ? { status: table.start } : {}), added: today() }
+    if (table.owner && !table.given) { record[table.owner] = me.id; if (table.ownerName) record[table.ownerName] = me.name }
+    await checkLinks(ctx, table.fields, record, me)
+    if (table.work) Object.assign(record, table.work(record))
+    if (table.number) record.number = await nextNumber(ctx, name, table.number)
+    const row = await ctx.tables.insert(name, record)
+    // Added first, then counted, so two sent together can't both stay.
+    if (table.single && (await ctx.tables.query(name, { filter: { [table.owner]: me.id }, limit: 2 })).length > 1) { await ctx.tables.delete(name, { id: row.id }); throw new Refuse(409, 'You can have only one. Please reload.') }
+    // Sent while this was being added? Then it is too late, and it goes again.
+    await stillOpen(ctx, table, row).catch(async (e) => { await ctx.tables.delete(name, { id: row.id }); throw e })
+    await note(ctx, name, row.id, 'Added', me)
+    if (table.then) { // such as marking a chat as answered
+      const to = table.fields[table.then.key].table, set = table.then.set(me, record)
+      if (set) await ctx.tables.update(to, { id: record[table.then.key], ...(table.then.when ? { status: table.then.when } : {}) }, set)
+      if (set && table.then.first) await ctx.tables.update(to, { id: record[table.then.key], [table.then.first]: null }, { [table.then.first]: today() }) // kept from the first time only
+    }
+    return { row: shown(row, name, me) }
   }
 
   if (action === 'read') { // suggests values from a picture. It saves nothing: the person checks them first
@@ -187,16 +293,42 @@ async function run(body: any, ctx: any, me: any) {
   // The status is part of the filter, so a change made meanwhile by someone else stops this one.
   const same = { id: row.id, ...(table.start ? { status: row.status } : {}) }
   if (action === 'change') {
-    mayChange(table, row, me, table.change)
+    mayChange(table, row, me, table.change); await stillOpen(ctx, table, row)
     const patch = clean(table, values, false)
     if (Object.keys(patch).length === 0) throw new Refuse(400, 'Nothing to change.')
-    return one(await ctx.tables.update(name, same, patch))
+    for (const [key, rule] of Object.entries<any>(table.fields)) if (rule.type === 'link' && rule.table === name && patch[key] === row.id) throw new Refuse(400, `${rule.label} can't be the same record.`)
+    await checkLinks(ctx, table.fields, patch, me)
+    if (table.work) Object.assign(patch, table.work({ ...row, ...patch }))
+    const done = one(await ctx.tables.update(name, same, patch))
+    // Sent while this was being changed? Then it goes back to what was sent.
+    await stillOpen(ctx, table, row).catch(async (e) => { await ctx.tables.update(name, { id: row.id }, Object.fromEntries(Object.keys(patch).map((k) => [k, row[k] ?? null]))); throw e })
+    await note(ctx, name, row.id, 'Changed', me)
+    return { row: shown(done.row, name, me) }
+  }
+  if (action === 'link') { // a new private link for someone outside. The one before stops working
+    if (!table.link || !within(reach(table.link, me.role), table, row, me)) throw new Refuse(403, 'You are not allowed to do that.')
+    const link = newLink(); one(await ctx.tables.update(name, same, { link_hash: await sha(link) })); await note(ctx, name, row.id, 'Made a private link', me)
+    return { link }
+  }
+  if (action === 'history') {
+    // Not for a client. And someone who was handed a thing doesn't learn who had it before.
+    if (!APP.history || me.role === APP.partyRole || (table.given && reach(table.see, me.role) !== 'all')) throw new Refuse(404, 'That was not found.')
+    const rows = await ctx.tables.query(APP.history, { filter: { record: row.id }, order: { column: 'created_at', ascending: false }, limit: 200 })
+    return { rows: rows.map((r: any) => Object.fromEntries(['id', 'record', 'kind', 'what', 'more', 'who', 'at'].map((k) => [k, r[k] ?? null]))) }
   }
   if (action === 'remove') {
-    mayChange(table, row, me, table.remove)
+    mayChange(table, row, me, table.remove); await stillOpen(ctx, table, row)
+    const takes: string[] = table.takes ?? [] // what goes with it, such as a ticket's messages
+    for (const [other, t] of Object.entries<any>(APP.tables)) if (!takes.includes(other)) for (const [key, rule] of Object.entries<any>(t.fields)) {
+      if (rule.type === 'link' && rule.table === name && (await ctx.tables.query(other, { filter: { [key]: row.id }, limit: 1 })).length) throw new Refuse(409, "Other records use this, so it can't be deleted.")
+    }
     const gone = await ctx.tables.delete(name, same)
     if (!gone.deleted) throw new Refuse(409, 'Someone else changed this. Please reload.')
+    // Sent while this was being deleted? Then it is put back, with its link.
+    await stillOpen(ctx, table, row).catch(async (e) => { const { id: _, created_at: __, updated_at: ___, ...back } = row; await ctx.tables.insert(name, back); throw e })
+    for (const other of takes) for (const [key, rule] of Object.entries<any>((APP.tables as any)[other].fields)) if (rule.type === 'link' && rule.table === name) await ctx.tables.delete(other, { [key]: row.id })
     if (table.file && row[table.file]) await ctx.storage.bucket(APP.bucket).delete(row[table.file])
+    await note(ctx, name, row.id, 'Deleted', me)
     return { removed: true }
   }
   if (table.file && action === 'attach') {
@@ -206,9 +338,10 @@ async function run(body: any, ctx: any, me: any) {
     const bucket = ctx.storage.bucket(APP.bucket)
     await bucket.put(key, f.bytes, { contentType: f.type })
     const saved = await ctx.tables.update(name, same, { [table.file]: key })
-    if (!saved?.length) { await bucket.delete(key); return one(saved) }
+    if (!saved?.length) await bucket.delete(key)
+    const done = one(saved)
     if (row[table.file]) await bucket.delete(row[table.file])
-    return one(saved)
+    return { row: shown(done.row, name, me) }
   }
   if (table.file && action === 'file') {
     const found = row[table.file] ? await ctx.storage.bucket(APP.bucket).get(row[table.file]) : null
@@ -219,8 +352,7 @@ async function run(body: any, ctx: any, me: any) {
   if (action === 'move') {
     const step = Object.hasOwn(table.moves ?? {}, move) ? table.moves[move] : null
     if (!step) throw new Refuse(404, 'That was not found.')
-    const r = reach(step.by, me.role)
-    if (r === 'none' || (r === 'own' && !isOwn(table, row, me))) throw new Refuse(403, 'You are not allowed to do that.')
+    if (!within(reach(step.by, me.role), table, row, me)) throw new Refuse(403, 'You are not allowed to do that.')
     if (step.notOwn && isOwn(table, row, me)) throw new Refuse(403, "You can't do that to your own. Ask someone else.")
     if (!step.from.includes(row.status)) throw new Refuse(409, `This is already ${row.status}.`)
     const patch: any = { ...(step.clear ?? {}), status: step.to }
@@ -231,7 +363,12 @@ async function run(body: any, ctx: any, me: any) {
     }
     if (step.stampBy) patch[step.stampBy] = me.name
     if (step.stampAt) patch[step.stampAt] = today()
-    return one(await ctx.tables.update(name, same, patch))
+    if (step.fields) { const given = clean({ fields: step.fields }, values, true); await checkLinks(ctx, step.fields, given, me); Object.assign(patch, given) }
+    if (step.check) Object.assign(patch, await step.check(ctx, row))
+    const done = one(await ctx.tables.update(name, same, patch))
+    const said = await Promise.all(Object.entries<any>(step.fields ?? {}).filter(([k]) => patch[k] != null).map(async ([k, r]) => r.type === 'person' ? (await team(ctx)).find((p: any) => p.id === patch[k])?.name : r.type === 'link' ? '' : String(patch[k])))
+    await note(ctx, name, row.id, step.label ?? move, me, [step.reason && patch[step.reason], ...said].filter(Boolean).join('. '))
+    return { row: shown(done.row, name, me) }
   }
   throw new Refuse(404, 'That was not found.')
 }
@@ -249,8 +386,9 @@ export default async function handler(request: any, ctx: any) {
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers })
   try {
     if (request.method !== 'POST') throw new Refuse(405, 'Not allowed.')
-    const me = await whoIs(request, ctx)
     const body = await request.json().catch(() => { throw new Refuse(400, 'That could not be read.') })
+    if (String(body?.action).startsWith('open.')) return Response.json(await openDoor(body, ctx), { headers })
+    const me = await whoIs(request, ctx)
     return Response.json(await run(body, ctx, me), { headers })
   } catch (e) {
     if (e instanceof Refuse) return Response.json({ error: e.message }, { status: e.status, headers })
@@ -258,3 +396,7 @@ export default async function handler(request: any, ctx: any) {
     return Response.json({ error: 'Something went wrong. Please try again.' }, { status: 500, headers })
   }
 }
+
+// Nothing in this app is open to people who aren't signed in.
+const openDoor = async (_body: any, _ctx: any): Promise<any> => { throw new Refuse(404, 'That was not found.') }
+const newLink = () => '', sha = async (s: string) => s
